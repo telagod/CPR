@@ -107,6 +107,21 @@ class DenseNet(BaseModel):
         super().__init__(layers, backbone_name, **kwargs)
     
     def load_backbone(self) -> densenet.DenseNet:
+        import os, re
+        # Try loading from local torchvision cache first (avoids HuggingFace hub timeout)
+        local_weights = {
+            'densenet201': os.path.expanduser('~/.cache/torch/hub/checkpoints/densenet201-c1103571.pth'),
+        }
+        local_path = local_weights.get(self.backbone_name)
+        if local_path and os.path.exists(local_path):
+            import torch as _torch
+            model = getattr(densenet, self.backbone_name)(pretrained=False)
+            state_dict = _torch.load(local_path, map_location='cpu', weights_only=True)
+            # Remap torchvision keys (norm.1 -> norm1, conv.1 -> conv1) to timm format
+            pattern = re.compile(r'(norm|conv)\.(\d+)\.')
+            state_dict = {pattern.sub(r'\1\2.', k): v for k, v in state_dict.items()}
+            model.load_state_dict(state_dict, strict=True)
+            return model
         return getattr(densenet, self.backbone_name)(pretrained=True)
 
 
