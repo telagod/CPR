@@ -13,6 +13,8 @@ from tqdm import tqdm, trange
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
+
 from dataset import DATASET_INFOS, CPRDataset, InfiniteSampler
 from models import create_model, MODEL_INFOS, CPR
 from test import test
@@ -44,14 +46,21 @@ def get_args_parser():
     parser.add_argument("--T", type=int, default=512)  # for image-level inference, DeSTSeg
     # model
     parser.add_argument("-pm", "--pretrained-model", type=str, default='DenseNet', choices=list(MODEL_INFOS.keys()), help="pretrained model")
+    # optimization enhancements
+    parser.add_argument("--hard-ratio", type=float, default=1.0, help="hard negative mining ratio (1.0=off, 0.5=top 50%%)")
+    parser.add_argument("--use-cosine-lr", action="store_true", help="use cosine annealing LR with warmup")
+    parser.add_argument("--warmup-steps", type=int, default=1000, help="warmup steps for cosine LR")
+    parser.add_argument("--output-dim", type=int, default=384, help="LRB output dimension")
+    parser.add_argument("--lightweight-lrb", action="store_true", help="use lightweight depthwise separable LRB")
     return parser
 
 class ContrastiveLoss(nn.Module):
-    def __init__(self, p_alpha: float = 0.8, n_alpha: float = -0.2, exponent: int = 1) -> None:
+    def __init__(self, p_alpha: float = 0.8, n_alpha: float = -0.2, exponent: int = 1, hard_ratio: float = 1.0) -> None:
         super().__init__()
         self.p_alpha = p_alpha
         self.n_alpha = n_alpha
         self.exponent = exponent
+        self.hard_ratio = hard_ratio  # 1.0 = original behavior, <1.0 = hard negative mining
 
     def forward(self, query_features, ref_features, query_positive_points, ref_positive_points, positive_weight, query_negative_points, ref_negative_points, negative_weight):
         query_positive_descriptors = F.grid_sample(query_features, query_positive_points[:, :, None], align_corners=False)[:, :, :, 0]  # b x d x n
@@ -59,7 +68,14 @@ class ContrastiveLoss(nn.Module):
         pos_loss = torch.pow(torch.clamp(self.p_alpha - F.cosine_similarity(query_positive_descriptors, ref_positive_descriptors), min=0) * positive_weight, self.exponent).sum() / max(1, (positive_weight > 0).sum())
         query_negative_descriptors = F.grid_sample(query_features, query_negative_points[:, :, None], align_corners=False)[:, :, :, 0]  # b x d x n
         ref_negative_descriptors = F.grid_sample(ref_features, ref_negative_points[:, :, None], align_corners=False)[:, :, :, 0]  # b x d x n
-        neg_loss = torch.pow(torch.clamp(F.cosine_similarity(query_negative_descriptors, ref_negative_descriptors) - self.n_alpha, min=0) * negative_weight, self.exponent).sum() / max(1, (negative_weight > 0).sum())
+        neg_per_sample = torch.clamp(F.cosine_similarity(query_negative_descriptors, ref_negative_descriptors) - self.n_alpha, min=0) * negative_weight
+        # Hard negative mining: only backprop through the hardest negatives
+        if self.hard_ratio < 1.0:
+            k = max(1, int(neg_per_sample.shape[1] * self.hard_ratio))
+            neg_per_sample, _ = neg_per_sample.topk(k, dim=1)
+            neg_loss = torch.pow(neg_per_sample, self.exponent).sum() / max(1, k * neg_per_sample.shape[0])
+        else:
+            neg_loss = torch.pow(neg_per_sample, self.exponent).sum() / max(1, (negative_weight > 0).sum())
         return pos_loss, neg_loss
     
 def train_one_step(model: CPR, batch, loss_fn):
@@ -107,12 +123,18 @@ def main(args):
     for sub_category in sub_categories:
         logger_handler_id = logger.add(os.path.join(args.log_path, sub_category, 'runtime.log'), mode='w')
         seed_worker       = fix_seeds(66)
-        model             = create_model(args.pretrained_model, layers).cuda().train()
+        model             = create_model(args.pretrained_model, layers, input_size=args.resize, output_dim=args.output_dim, lightweight_lrb=args.lightweight_lrb).cuda().train()
         dataset           = CPRDataset(args.dataset_name, sub_category, args.resize, args.data_dir, args.scales, args.region_sizes, args.retrieval_dir, args.foreground_dir)
         writer            = SummaryWriter(os.path.join(args.log_path, sub_category), flush_secs=10)
         dataloader        = DataLoader(dataset, batch_size=args.batch_size, sampler=InfiniteSampler(dataset), num_workers=args.num_workers, pin_memory=True, worker_init_fn=seed_worker)
         optimizer         = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-2)
-        loss_fn           = ContrastiveLoss(exponent=3).cuda()
+        loss_fn           = ContrastiveLoss(exponent=3, hard_ratio=args.hard_ratio).cuda()
+        # LR scheduler
+        scheduler = None
+        if args.use_cosine_lr:
+            warmup_sched = LinearLR(optimizer, start_factor=0.01, total_iters=args.warmup_steps)
+            cosine_sched = CosineAnnealingLR(optimizer, T_max=max(1, args.steps - args.warmup_steps), eta_min=1e-6)
+            scheduler = SequentialLR(optimizer, [warmup_sched, cosine_sched], milestones=[args.warmup_steps])
         dataloader_iter   = iter(dataloader)
         for global_step in trange(1, args.steps+1, leave=False, desc=f'{sub_category} train'):
             batch  = [x.cuda() for x in next(dataloader_iter)]
@@ -120,7 +142,11 @@ def main(args):
             optimizer.zero_grad()
             loss_d['loss'].backward()
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
             [writer.add_scalar(f"train/{k}", v.item(), global_step) for k, v in loss_d.items()]
+            if scheduler is not None:
+                writer.add_scalar("train/lr", optimizer.param_groups[0]['lr'], global_step)
             if global_step % args.test_per_steps == 0 or global_step == args.steps: 
                 ret = test(model, dataset.train_fns, dataset.test_fns, dataset.retrieval_result, dataset.foreground_result, args.resize, args.region_sizes, dataset.root_dir, args.k_nearest, args.T)
                 torch.save(model.state_dict(), os.path.join(args.log_path, sub_category, f'{global_step:05d}.pth'))

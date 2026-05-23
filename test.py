@@ -34,6 +34,8 @@ def get_args_parser():
     parser.add_argument("-rs", "--region-sizes", type=int, nargs="+", help="local retrieval region size", default=[3, 1])
     parser.add_argument("-pm", "--pretrained-model", type=str, default='DenseNet', choices=list(MODEL_INFOS.keys()), help="pretrained model")
     parser.add_argument("--checkpoints", type=str, nargs="+", default=None, help="checkpoints")
+    parser.add_argument("--output-dim", type=int, default=384, help="LRB output dimension")
+    parser.add_argument("--lightweight-lrb", action="store_true", help="use lightweight depthwise separable LRB")
     return parser
 
 @torch.no_grad()
@@ -123,7 +125,7 @@ def main(args):
     layers = [model_info['layers'][model_info['scales'].index(scale)] for scale in args.scales]
     for sub_category_idx, sub_category in enumerate(sub_categories):
         fix_seeds(66)
-        model             = create_model(args.pretrained_model, layers).cuda()
+        model             = create_model(args.pretrained_model, layers, input_size=args.resize, output_dim=args.output_dim, lightweight_lrb=args.lightweight_lrb).cuda()
         if args.checkpoints is not None:
             checkpoint_fn = args.checkpoints[0] if len(args.checkpoints) == 1 else args.checkpoints[sub_category_idx]
             if '{category}' in checkpoint_fn: checkpoint_fn = checkpoint_fn.format(category=sub_category)
